@@ -267,7 +267,7 @@ test("ImageOptimizerController - blocks private IPv4/IPv6 SSRF addresses", async
 
 test("env.ts - fails fast in production when JWT_SECRET is missing or dev fallback, and defaults SERVER_HOST to 127.0.0.1", () => {
   const backendDir = path.resolve(import.meta.dirname, "..");
-  const rootNodeModules = fs.existsSync(path.join(backendDir, "node_modules"))
+  const rootNodeModules = fs.existsSync(path.join(backendDir, "node_modules", "tsx"))
     ? path.join(backendDir, "node_modules")
     : path.resolve(backendDir, "../../node_modules");
   const envSrcPath = path.resolve(backendDir, "src/shared/config/env.ts");
