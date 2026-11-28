@@ -41,4 +41,5 @@ export const DEFAULT_HEADERS = {
   'Accept': 'application/json',
   'Bypass-Tunnel-Reminder': 'true',
   'User-Agent': 'Presco-k6-PerformanceTest/1.0',
+  ...(__ENV.K6_TEST_SECRET ? { 'x-k6-test-secret': __ENV.K6_TEST_SECRET } : {}),
 };
