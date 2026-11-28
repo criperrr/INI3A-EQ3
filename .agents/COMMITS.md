@@ -4749,3 +4749,16 @@ Allowed Types: `feat`, `fix`, `docs`, `refactor`, `style`, `chore`.
   - `src/frontend/app/**`, `src/frontend/components/**`, `src/frontend/content/**`, `src/frontend/services/**`, `src/frontend/utils/**`, `src/frontend/i18n/locales/**`
   - `deploy/**`, `ecosystem.config.cjs`, `scripts/deploy_remote.sh`
 - **Impact / Next Steps:** 61/61 testes do backend aprovados, typecheck frontend/backend sem erros e deploy em produção validado (`HTTP 200 /health`). Versionado em `v1.7.0` e enviado para `dev` via PR.
+
+## `2026-11-25 23:28` - `fix(ci)`: Hardening estrutural do Nightly Audit, ressincronização de lockfile e calibragem k6
+
+- **Description:** Corrigida a causa raiz das falhas consecutivas do workflow `nightly-audit.yml` (runs `45601171440`, `44065232659`, `43839303304`): ressincronização do `package-lock.json` para `esbuild@0.27.7`, liberação em `allowScripts`, fallback de instalação no CI, limpeza de artefatos stale (`summary.json`), unificação de `JWT_SECRET`, retries com falha real em `db:migrate`/`db:seed`, monitoramento de PID e log dump no boot do backend, execução completa das fases de auditoria (k6 Smoke/Journeys/Stress, Concorrência, Caos Redis com reconexão ativa e Integridade), sonda informativa não-bloqueante do servidor CTI ciente da janela de desligamento noturno (00:00-08:00 BRT), calibragem de `SMOKE_THRESHOLDS`/`LOAD_THRESHOLDS`/`STRESS_THRESHOLDS` para runners 2-vCPU, blindagem de `09_image_optimization.js` contra instabilidade upstream da OpenFoodFacts e remoção de emoji residual em `tests/k6/main.js`.
+- **Files Modified:**
+  - `.github/workflows/nightly-audit.yml`
+  - `package.json`
+  - `package-lock.json`
+  - `tests/k6/config/thresholds.js`
+  - `tests/k6/scenarios/09_image_optimization.js`
+  - `tests/k6/main.js`
+  - `.agents/CURRENT.md`
+- **Impact / Next Steps:** Nightly Audit blindado contra falsos positivos de ambiente/lockfile/rede externa sem perder detecção de erros 500, crashes ou regressões. Aguardando validação e comando explícito de commit/PR na branch `fix/nightly-audit-hardening`.

@@ -109,7 +109,7 @@ export function handleSummary(data) {
 </head>
 <body>
   <div class="card">
-    <h1>📊 Relatório de Testes de Carga & Funcionais - Presco (Grafana k6)</h1>
+    <h1>Relatório de Testes de Carga & Funcionais - Presco (Grafana k6)</h1>
     <p>Ambiente: <strong>${CURRENT_ENV.name}</strong> (${CURRENT_ENV.baseUrl})</p>
     <p>Data do teste: <strong>${new Date().toISOString()}</strong></p>
     

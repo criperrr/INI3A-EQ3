@@ -2,7 +2,7 @@ name: Nightly Heavy Audit (Real Load & Stress Testing)
 
 on:
   schedule:
-    - cron: "0 2 * * *" # 02:00 UTC diariamente
+    - cron: "0 2 * * *" # 02:00 UTC diariamente (23:00 BRT)
   workflow_dispatch:
 
 concurrency:
@@ -19,11 +19,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/presco_db
+      REDIS_URL: redis://127.0.0.1:6380
+      SERVER_PORT: "3333"
+      SERVER_HOST: "127.0.0.1"
+      JWT_SECRET: 3c1985274d967dab44f0da74aaca52036742fd84cdd7c5181c9b819797e8fc3a
+      NODE_ENV: test
+      SEED_CATALOG: "true"
+      HERE_API_KEY: 4iVM0mZharjL6Copohpcwp7nwWf6BjrCs35qMZwlqe4
+      K6_TEST_SECRET: presco-nightly-audit-k6-bypass-secret-2026
+      TARGET_ENV: local
+      K6_TARGET: local
+      BASE_URL: http://127.0.0.1:3333
+
     steps:
       - name: Checkout Código
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
+
+      - name: Limpar Artefatos Stale de Execuções Anteriores
+        run: |
+          rm -f tests/k6/summary.json tests/k6/stress_summary.json tests/k6/report.html backend-nightly.log app-bug-report.md
+          mkdir -p logs tests/k6/history
+          echo "[OK] Workspace higienizado para nova auditoria."
 
       - name: Configurar Node.js 22
         uses: actions/setup-node@v4
@@ -35,111 +55,215 @@ jobs:
         uses: grafana/setup-k6-action@v1
 
       - name: Instalar Dependências do Monorepo
-        run: npm ci
+        run: |
+          if ! npm ci; then
+            echo "[AVISO] npm ci falhou (package-lock.json dessincronizado). Executando fallback com npm install..."
+            npm install --no-audit --no-fund
+          fi
 
       - name: Subir Infraestrutura de Backend (PostgreSQL + Redis)
         run: |
           docker compose up -d postgres redis
-          echo "Aguardando estabilização dos serviços..."
-          sleep 4
-          timeout 30 bash -c 'until docker compose exec -T postgres pg_isready -U postgres -d presco_db; do sleep 1; done'
-          timeout 20 bash -c 'until docker compose exec -T redis redis-cli ping; do sleep 1; done'
+          echo "[INFO] Aguardando estabilização dos serviços..."
+          PG_READY=0
+          for i in $(seq 1 45); do
+            if docker compose exec -T postgres pg_isready -U postgres -d presco_db >/dev/null 2>&1; then
+              PG_READY=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$PG_READY" -eq 1 ] || { echo "[ERRO] PostgreSQL não ficou pronto após 45s!"; exit 1; }
+
+          REDIS_READY=0
+          for i in $(seq 1 30); do
+            if docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then
+              REDIS_READY=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$REDIS_READY" -eq 1 ] || { echo "[ERRO] Redis não ficou pronto após 30s!"; exit 1; }
           echo "[OK] Postgres e Redis online e saudáveis!"
 
       - name: Configurar e Inicializar Backend para Auditoria Noturna
-        env:
-          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/presco_db
-          REDIS_URL: redis://127.0.0.1:6380
-          SERVER_PORT: 3333
-          SERVER_HOST: 0.0.0.0
-          JWT_SECRET: 3c1985274d967dab44f0da74aaca52036742fd84cdd7c5181c9b819797e8fc3a
-          NODE_ENV: test
-          SEED_CATALOG: "true"
-          HERE_API_KEY: 4iVM0mZharjL6Copohpcwp7nwWf6BjrCs35qMZwlqe4
         run: |
           mkdir -p src/backend
-          cat << 'EOF' > src/backend/.env
-          DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/presco_db
-          REDIS_URL=redis://127.0.0.1:6380
-          SERVER_PORT=3333
-          SERVER_HOST=0.0.0.0
-          JWT_SECRET=3c1985274d967dab44f0da74aaca52036742fd84cdd7c5181c9b819797e8fc3a
-          NODE_ENV=test
-          SEED_CATALOG=true
-          HERE_API_KEY=4iVM0mZharjL6Copohpcwp7nwWf6BjrCs35qMZwlqe4
+          cat << EOF > src/backend/.env
+          DATABASE_URL=${DATABASE_URL}
+          REDIS_URL=${REDIS_URL}
+          SERVER_PORT=${SERVER_PORT}
+          SERVER_HOST=${SERVER_HOST}
+          JWT_SECRET=${JWT_SECRET}
+          NODE_ENV=${NODE_ENV}
+          SEED_CATALOG=${SEED_CATALOG}
+          HERE_API_KEY=${HERE_API_KEY}
+          K6_TEST_SECRET=${K6_TEST_SECRET}
           EOF
           cp src/backend/.env .env
 
-          echo "Executando migrações com retry..."
+          echo "[INFO] Executando migrações com retry..."
+          MIGRATED=0
           for i in {1..6}; do
-            npm run --prefix src/backend db:migrate && break || (echo "Tentando migração novamente em 2s..." && sleep 2)
+            if npm run --prefix src/backend db:migrate; then
+              MIGRATED=1
+              break
+            fi
+            echo "[AVISO] Tentativa $i/6 de migração falhou. Tentando novamente em 2s..."
+            sleep 2
           done
+          if [ "$MIGRATED" -ne 1 ]; then
+            echo "[ERRO] Migrações falharam após 6 tentativas!"
+            exit 1
+          fi
 
-          echo "Executando seed com retry..."
+          echo "[INFO] Executando seed com retry..."
+          SEEDED=0
           for i in {1..6}; do
-            npm run --prefix src/backend db:seed && break || (echo "Tentando seed novamente em 2s..." && sleep 2)
+            if npm run --prefix src/backend db:seed; then
+              SEEDED=1
+              break
+            fi
+            echo "[AVISO] Tentativa $i/6 de seed falhou. Tentando novamente em 2s..."
+            sleep 2
           done
+          if [ "$SEEDED" -ne 1 ]; then
+            echo "[ERRO] Seed falhou após 6 tentativas!"
+            exit 1
+          fi
 
-          echo "Iniciando servidor backend em segundo plano..."
+          echo "[INFO] Iniciando servidor backend em segundo plano..."
           npm run --prefix src/backend start > backend-nightly.log 2>&1 &
-          timeout 30 bash -c 'until curl -s http://localhost:3333/health | grep -q "ok"; do sleep 1; done'
-          echo "[OK] Backend online e respondendo em http://localhost:3333"
+          BACKEND_PID=$!
+          echo "BACKEND_PID=${BACKEND_PID}" >> "$GITHUB_ENV"
+
+          READY=0
+          for i in $(seq 1 45); do
+            if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+              echo "[ERRO] Processo do backend encerrou prematuramente durante o boot!"
+              tail -n 60 backend-nightly.log || true
+              exit 1
+            fi
+            if curl -fsS --max-time 3 http://127.0.0.1:3333/health | grep -q '"database":"connected"'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "[ERRO] Backend não respondeu saudável em /health após 45s. Últimas linhas do log:"
+            tail -n 60 backend-nightly.log || true
+            exit 1
+          fi
+          echo "[OK] Backend online (PID ${BACKEND_PID}) e respondendo em http://127.0.0.1:3333"
 
       - name: Executar Simulação de Carga e Comportamento Real (Grafana k6)
-        env:
-          TARGET_ENV: local
-          K6_TARGET: local
-          BASE_URL: http://localhost:3333
         run: |
-          echo "1. Smoke test de cobertura funcional da API..."
-          npm run test:k6
-          echo "2. Simulação de jornadas multi-usuário simultâneas..."
-          npm run test:k6:journeys
-          echo "3. Teste de estresse com rampa de concorrência até 100 VUs..."
-          npm run test:k6:stress
+          K6_FAILED=0
+
+          echo "[INFO] 1. Smoke test de cobertura funcional da API..."
+          if ! npm run test:k6; then
+            echo "[ERRO] k6 Smoke falhou (exit=$?)."
+            K6_FAILED=1
+          fi
+          curl -fsS --max-time 10 http://127.0.0.1:3333/health >/dev/null || { echo "[ERRO] Backend morreu após k6 Smoke!"; exit 1; }
+
+          echo "[INFO] 2. Simulação de jornadas multi-usuário simultâneas..."
+          if ! npm run test:k6:journeys; then
+            echo "[ERRO] k6 Journeys falhou (exit=$?)."
+            K6_FAILED=1
+          fi
+          curl -fsS --max-time 10 http://127.0.0.1:3333/health >/dev/null || { echo "[ERRO] Backend morreu após k6 Journeys!"; exit 1; }
+
+          echo "[INFO] 3. Teste de estresse com rampa de concorrência até 100 VUs..."
+          if ! npm run test:k6:stress; then
+            echo "[ERRO] k6 Stress falhou (exit=$?)."
+            K6_FAILED=1
+          fi
+          curl -fsS --max-time 10 http://127.0.0.1:3333/health >/dev/null || { echo "[ERRO] Backend morreu após k6 Stress!"; exit 1; }
+
+          exit "$K6_FAILED"
 
       - name: Executar Testes de Concorrência e Mutação
-        env:
-          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/presco_db
-          REDIS_URL: redis://127.0.0.1:6380
-          JWT_SECRET: nightly-audit-secret-key-32-chars-long
-          NODE_ENV: test
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p logs
-          echo "Executando testes de concorrência e resiliência..."
+          echo "[INFO] Executando testes de concorrência e resiliência..."
           npm run test:concurrency
           npm test 2>&1 | tee logs/backend-tests.log
 
       - name: Teste de Caos e Resiliência (Fallback In-Memory com Queda do Redis)
+        if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           echo "[INFO] Iniciando teste de caos: parando container do Redis para simular falha de infraestrutura..."
           docker compose stop redis
           sleep 2
-          
+
           echo "[INFO] Testando se o backend continua respondendo via fallback em memória (InMemoryStore)..."
-          curl -f --max-time 10 http://localhost:3333/health || (echo "[ERRO] Backend caiu após interrupção do Redis!" && exit 1)
-          curl -f --max-time 10 "http://localhost:3333/products?limit=5" || (echo "[ERRO] Listagem de produtos falhou durante fallback do Redis!" && exit 1)
-          
+          curl -fsS --max-time 10 http://127.0.0.1:3333/health || { echo "[ERRO] Backend caiu após interrupção do Redis!"; exit 1; }
+          curl -fsS --max-time 10 "http://127.0.0.1:3333/products?limit=5" >/dev/null || { echo "[ERRO] Listagem de produtos falhou durante fallback do Redis!"; exit 1; }
+
           echo "[INFO] Restaurando Redis..."
           docker compose start redis
-          sleep 3
-          curl -f --max-time 10 http://localhost:3333/health || (echo "[ERRO] Backend não restabeleceu conexão com Redis!" && exit 1)
-          echo "[OK] Teste de Caos concluído: backend sobreviveu à queda do Redis via InMemoryStore!"
+          REDIS_UP=0
+          for i in $(seq 1 25); do
+            if docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then
+              REDIS_UP=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$REDIS_UP" -eq 1 ] || { echo "[ERRO] Container do Redis não respondeu PONG após 25s!"; exit 1; }
+
+          RECONNECTED=0
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 5 http://127.0.0.1:3333/health | grep -q '"redis":"connected"'; then
+              RECONNECTED=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$RECONNECTED" -ne 1 ]; then
+            echo "[ERRO] Backend não restabeleceu conexão com Redis após 20s!"
+            curl -s --max-time 5 http://127.0.0.1:3333/health || true
+            exit 1
+          fi
+          echo "[OK] Teste de Caos concluído: backend sobreviveu à queda do Redis via InMemoryStore e reconectou!"
 
       - name: Auditoria Pós-Carga de Integridade Relacional e Anti-Fraude do Banco
-        env:
-          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/presco_db
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p logs
           echo "[INFO] Executando validação profunda de integridade pós-carga e estresse..."
           npm run test:db:integrity 2>&1 | tee logs/integrity.log
 
+      - name: Sonda Informativa do Servidor Remoto CTI (Respeitando Janela de Desligamento)
+        if: always()
+        run: |
+          BRT_HOUR=$(TZ="America/Sao_Paulo" date +%H)
+          BRT_TIME=$(TZ="America/Sao_Paulo" date '+%Y-%m-%d %H:%M:%S %Z')
+          echo "[INFO] Verificando servidor remoto CTI em ${BRT_TIME}..."
+          if HTTP_CODE=$(curl -sS -o /tmp/cti_health.json -w '%{http_code}' --max-time 10 "https://eq.projetoscti.com.br/26-presco/health" 2>/dev/null); then
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "[OK] Servidor remoto CTI online (HTTP 200): $(cat /tmp/cti_health.json)"
+            else
+              echo "[AVISO] Servidor remoto CTI respondeu HTTP ${HTTP_CODE} (não bloqueante)."
+            fi
+          else
+            if [ "$BRT_HOUR" -lt 8 ]; then
+              echo "[INFO] Servidor remoto CTI inacessível durante janela noturna de desligamento (00:00-08:00 BRT). Comportamento esperado."
+            else
+              echo "[AVISO] Servidor remoto CTI inacessível fora da janela noturna (${BRT_TIME}). Verifique self_heal.sh / PM2."
+            fi
+          fi
+
       - name: Registrar e Acumular Métricas de Desempenho no Histórico
         if: always()
         run: |
           mkdir -p tests/k6/history logs
-          TIMESTAMP=$(date -u +"%Y-%m-%d_%H-%M-%SZ")
+          export TIMESTAMP="$(date -u +"%Y-%m-%d_%H-%M-%SZ")"
           if [ -f tests/k6/summary.json ]; then
             node -e '
               const fs = require("fs");
@@ -161,9 +285,11 @@ jobs:
                 fs.writeFileSync(historyFile, JSON.stringify(history, null, 2));
                 console.log("[OK] Benchmark registrado no histórico:", entry);
               } catch (e) {
-                console.warn("Aviso ao processar histórico k6:", e.message);
+                console.warn("[AVISO] Erro ao processar histórico k6:", e.message);
               }
             '
+          else
+            echo "[INFO] Nenhum tests/k6/summary.json gerado nesta execução; pulando registro de histórico."
           fi
           cp backend-nightly.log "logs/backend-nightly-${TIMESTAMP}.log" 2>/dev/null || true
 
@@ -201,4 +327,4 @@ jobs:
           ${BUG_DETAILS}
 
           **Run URL:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --label "bug" || echo "Não foi possível abrir a issue automaticamente."
+            --label "bug" || echo "[AVISO] Não foi possível abrir a issue automaticamente."

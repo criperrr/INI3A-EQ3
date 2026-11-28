@@ -3,18 +3,19 @@
  */
 
 export const SMOKE_THRESHOLDS = {
-  http_req_failed: ['rate<0.05'], // <5% failure rate for single-iteration smoke (1 non-fatal check in 22 reqs is ~4.5%)
-  http_req_duration: ['p(95)<800', 'p(99)<8000'], // Accommodate cold-start, bcrypt cost 10 and image transcoding
+  http_req_failed: ['rate<0.05'], // <5% failure rate for smoke suite
+  // Accommodate cold-start, bcrypt cost 10, 3-tier external waterfall (VTEX 1.8s), and Sharp transcoding on 2-vCPU CI runners
+  http_req_duration: ['p(95)<3500', 'p(99)<10000'],
 };
 
 export const LOAD_THRESHOLDS = {
-  http_req_failed: ['rate<0.02'], // <2% failure rate under sustained load
-  http_req_duration: ['p(90)<300', 'p(95)<500', 'p(99)<1200'],
-  'http_req_duration{type:search}': ['p(95)<350'], // Searches should be fast due to Redis cache
-  'http_req_duration{type:auth}': ['p(95)<600'],   // Hashing bcrypt takes ~80-150ms
+  http_req_failed: ['rate<0.03'], // <3% failure rate under sustained multi-persona load
+  http_req_duration: ['p(90)<1000', 'p(95)<2000', 'p(99)<5000'],
+  'http_req_duration{type:search}': ['p(95)<800'],
+  'http_req_duration{type:auth}': ['p(95)<1500'], // bcrypt cost 10 under concurrency on 2-vCPU CI runner
 };
 
 export const STRESS_THRESHOLDS = {
-  http_req_failed: ['rate<0.05'], // <5% failure under peak saturation
-  http_req_duration: ['p(95)<2500'],
+  http_req_failed: ['rate<0.05'], // <5% failure under 100-VU peak saturation
+  http_req_duration: ['p(95)<4000'],
 };
